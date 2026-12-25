@@ -4,12 +4,24 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to the same PR makes the run in flight worthless: cancel it
+# rather than finish it. Runs on main are never cancelled (each is keyed by
+# its own commit), so every merge keeps its own result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          # Keyed on uv.lock: restores the downloaded wheels instead of
+          # fetching every dependency again on each run.
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - run: uv sync
       - run: uv run ruff check .
       - run: uv run pytest -q
