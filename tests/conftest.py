@@ -164,6 +164,50 @@ def _no_real_network(monkeypatch):
             monkeypatch.setattr(module, "fetch_html", guarded_fetch)
 
 
+# ── Scratch databases on disk ────────────────────────────────────────────
+#
+# The 22 migration test files run the real `alembic upgrade` against a scratch
+# SQLite FILE under tmp_path -- 52 revisions, most of them batch table
+# rebuilds, each committed separately. With SQLite's default
+# `synchronous=FULL` every one of those commits waits for the disk to confirm
+# the write, which is a durability guarantee a file deleted seconds later has
+# no use for, and it is most of what those tests cost.
+#
+# Measured in one session on one machine, which was shared and noisy at the
+# time (so read the ranges, not the digits):
+#
+#     one `upgrade head` on a scratch file       2.9s      -> 1.2s
+#     the 70 migration tests, serial (-n0)       137-166s  -> 46-72s
+#
+# What changes is ONLY whether SQLite waits for fsync. The SQL each migration
+# runs, the schema it leaves and every row in it are identical; the one thing
+# given up is surviving a power cut mid-test.
+#
+# Scoped by connection type, deliberately: `alembic/env.py` builds a plain
+# sync engine, so its DBAPI connection is a real `sqlite3.Connection`. The
+# `db` fixture below is aiosqlite, whose connection is an adapter object, and
+# is in-memory besides -- it never reaches this branch and pays nothing.
+# Nothing here touches production: this listener exists only in the test
+# process, and `db/session.py` registers its own pragmas on its own engine.
+
+
+def _scratch_files_skip_fsync(dbapi_conn, _record):
+    import sqlite3
+
+    if isinstance(dbapi_conn, sqlite3.Connection):
+        dbapi_conn.execute("PRAGMA synchronous=OFF")
+
+
+def _register_scratch_pragma():
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    event.listen(Engine, "connect", _scratch_files_skip_fsync)
+
+
+_register_scratch_pragma()
+
+
 # ── The database fixtures ────────────────────────────────────────────────
 #
 # These replaced 81 byte-identical copies of the same fixture, spread across 79
