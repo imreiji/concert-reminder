@@ -164,6 +164,98 @@ def _no_real_network(monkeypatch):
             monkeypatch.setattr(module, "fetch_html", guarded_fetch)
 
 
+# ── The web app, built once per worker ───────────────────────────────────
+#
+# 68 test files build their client with `create_app()`, once per test. The
+# call itself is cheap (~5ms) because this FastAPI defers the expensive half:
+# `include_router` only records the router, and the per-route work --
+# resolving every dependency tree and building a pydantic adapter for every
+# parameter, across ~115 routes -- happens on the app's FIRST REQUEST. So each
+# of those tests paid for all of it again, to produce an answer that depends
+# on nothing a test changes.
+#
+# Measured in one session on a shared, noisy machine (read the ranges):
+#
+#     TestClient(create_app()).get("/healthz")   ~250ms  -> ~65ms on a built app
+#
+# What is shared is the app OBJECT and the route metadata hanging off it.
+# What is not: the database (still one fresh in-memory DB per test, wired in
+# through `dependency_overrides`, which FastAPI reads per request), the
+# TestClient and its cookie jar, and every monkeypatched setting that routes
+# read at request time.
+#
+# Four guards keep that honest, since nothing would report it if it were not:
+#
+#   * The cache is keyed on the three settings `create_app()` reads at BUILD
+#     time (`session_secret`, `base_url`, `rehearsal_enabled`). A test that
+#     flips one gets an app built for that value, exactly as before.
+#     `test_built_app_reuse.py` fails if `create_app` starts reading a
+#     setting nobody has classified, so the key cannot rot silently.
+#   * `dependency_overrides` is emptied before the app is handed out and again
+#     afterwards, so one test's session never reaches the next.
+#   * Only the FIRST `create_app()` call in a test is served from the cache. A
+#     test that builds two apps wants two apps.
+#   * A test that changes the app itself -- test_error_pages.py registers
+#     probe routes on it -- is detected by fingerprint after the test, and that
+#     app is thrown away rather than handed to anyone else.
+
+
+_BUILT_APPS: dict[tuple, tuple] = {}
+
+
+def _app_build_key() -> tuple:
+    from app.config import settings
+
+    return (settings.session_secret, settings.base_url, settings.rehearsal_enabled)
+
+
+def _app_fingerprint(app) -> tuple:
+    """Everything a test could add to an app that a later test would inherit."""
+    return (
+        tuple(id(route) for route in app.router.routes),
+        tuple(id(m) for m in app.user_middleware),
+        tuple((key, id(handler)) for key, handler in app.exception_handlers.items()),
+        tuple(sorted(app.state._state)),
+        len(app.router.on_startup),
+        len(app.router.on_shutdown),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _reuse_built_app(request, monkeypatch):
+    import app.web.app as web_app
+
+    real_create_app = web_app.create_app
+    handed_out: list[tuple] = []
+
+    def create_app():
+        if handed_out:
+            return real_create_app()
+        key = _app_build_key()
+        if key not in _BUILT_APPS:
+            built = real_create_app()
+            _BUILT_APPS[key] = (built, _app_fingerprint(built))
+        app, _ = _BUILT_APPS[key]
+        app.dependency_overrides.clear()
+        handed_out.append((key, app))
+        return app
+
+    create_app.__wrapped__ = real_create_app
+    monkeypatch.setattr(web_app, "create_app", create_app)
+    # Test modules bind the name at import (`from app.web.app import
+    # create_app`), so the module attribute alone would never be seen.
+    if getattr(request.module, "create_app", None) is real_create_app:
+        monkeypatch.setattr(request.module, "create_app", create_app)
+
+    yield
+
+    for key, app in handed_out:
+        app.dependency_overrides.clear()
+        cached = _BUILT_APPS.get(key)
+        if cached is not None and cached[0] is app and _app_fingerprint(app) != cached[1]:
+            del _BUILT_APPS[key]
+
+
 # ── The database fixtures ────────────────────────────────────────────────
 #
 # These replaced 81 byte-identical copies of the same fixture, spread across 79
